@@ -76,10 +76,14 @@ jobs:
             --output ./publish
 
       - name: Create release artifact
+        id: artifact
         run: |
+          # The manifest is part of the package the server installs from.
+          cp plugin.json publish/plugin.json
           cd publish
           zip -r ../Overseer.RepRapFirmware-v${{ steps.get_version.outputs.VERSION }}.zip .
           cd ..
+          echo "sha256=$(sha256sum Overseer.RepRapFirmware-v${{ steps.get_version.outputs.VERSION }}.zip | cut -d' ' -f1)" >> $GITHUB_OUTPUT
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -89,6 +93,8 @@ jobs:
           draft: false
           prerelease: ${{ contains(steps.get_version.outputs.VERSION, '-') }}
           generate_release_notes: true
+          body: |
+            Package SHA-256: `${{ steps.artifact.outputs.sha256 }}`
           files: |
             Overseer.RepRapFirmware-v${{ steps.get_version.outputs.VERSION }}.zip
         env:
