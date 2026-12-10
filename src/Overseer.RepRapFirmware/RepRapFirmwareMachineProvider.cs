@@ -5,9 +5,8 @@ using Overseer.Server.Integration.Machines;
 
 namespace Overseer.RepRapFirmware;
 
-public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
-  : RepRapFirmwareMachineProviderBase<RepRapFirmwareMachine>,
-    IDisposable
+public class RepRapFirmwareMachineProvider(Func<HttpClient> httpClientFactory)
+  : RepRapFirmwareMachineProviderBase<RepRapFirmwareMachine>
 {
   static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
 
@@ -22,16 +21,21 @@ public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
   const int MaxExceptionCount = 5;
   const int ExceptionBackoffMinutes = 2;
 
-  public override void Start<TMachine>(int interval, TMachine machine)
+  public override string MachineType => "RepRapFirmware (Standalone)";
+
+  public override ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
   {
     ObjectDisposedException.ThrowIf(_disposed, this);
+    ArgumentNullException.ThrowIfNull(machine);
+    ArgumentNullException.ThrowIfNull(sink);
 
     Machine = machine as RepRapFirmwareMachine ?? new RepRapFirmwareMachine(machine);
+    Sink = sink;
 
     _cachedSession = null;
 
     _timer?.Dispose();
-    _timer = new(interval) { AutoReset = false };
+    _timer = new(intervalMs) { AutoReset = false };
     _timer.Elapsed += async (sender, args) =>
     {
       try
@@ -55,9 +59,11 @@ public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
       }
     };
     _timer.Start();
+
+    return ValueTask.CompletedTask;
   }
 
-  public override void Stop()
+  public override ValueTask StopAsync(CancellationToken cancellationToken = default)
   {
     _timer?.Dispose();
     _timer = null;
@@ -65,18 +71,18 @@ public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
     _cancellation?.Dispose();
     _cancellation = null;
     _cachedSession = null;
+    Sink = null;
+    return ValueTask.CompletedTask;
   }
 
-  public void Dispose()
+  public override async ValueTask DisposeAsync()
   {
     if (_disposed)
       return;
+
+    await StopAsync();
     _disposed = true;
-
-    Stop();
     _pollLock.Dispose();
-
-    GC.SuppressFinalize(this);
   }
 
   async Task Poll()
@@ -142,22 +148,28 @@ public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
     if (model == null)
       return status;
 
-    status.State = MapState(model.State?.Status);
-
-    if (model.Heat != null)
-      status.Temperatures = ReadTemperatures(model.Heat);
+    var state = MapState(model.State?.Status);
+    var temperatures = model.Heat != null ? ReadTemperatures(model.Heat) : status.Temperatures;
+    status = status with { State = state, Temperatures = temperatures };
 
     if (status.State == MachineState.Operational || status.State == MachineState.Paused)
     {
       var extruders = await FetchModel<List<Extruder>>("move.extruders", string.Empty, cancellation);
-      status.ElapsedJobTime = model.Job?.Duration ?? 0;
       var file = await FetchModel<GCodeFileInfo>("job.file", string.Empty, cancellation);
 
       if (extruders != null)
       {
         var (timeRemaining, progress) = CalculateCompletion(model, extruders, file);
-        status.Progress = progress;
-        status.EstimatedTimeRemaining = timeRemaining;
+        status = status with
+        {
+          ElapsedJobTime = model.Job?.Duration ?? 0,
+          Progress = progress,
+          EstimatedTimeRemaining = timeRemaining,
+        };
+      }
+      else
+      {
+        status = status with { ElapsedJobTime = model.Job?.Duration ?? 0 };
       }
     }
 
@@ -215,7 +227,7 @@ public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
     using var request = new HttpRequestMessage(HttpMethod.Get, uriBuilder.Uri);
     request.Headers.Add("X-Session-Key", session.SessionKey.ToString());
 
-    var httpClient = httpClientFactory.CreateClient();
+    var httpClient = httpClientFactory();
     var response = await httpClient.SendAsync(request, cancellation);
 
     // If the request failed and we haven't retried yet, invalidate the
@@ -247,7 +259,7 @@ public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
 
     // Password must be in the query string per the RRF HTTP API specification
     var connectUri = $"{Machine.Url}/rr_connect?password={Uri.EscapeDataString(password)}&sessionKey=yes";
-    var httpClient = httpClientFactory.CreateClient();
+    var httpClient = httpClientFactory();
     var connectResponseStr = await httpClient.GetStringAsync(connectUri, cancellation);
     var connectResponse = JsonSerializer.Deserialize<ConnectResponse>(connectResponseStr, JsonOptions);
 

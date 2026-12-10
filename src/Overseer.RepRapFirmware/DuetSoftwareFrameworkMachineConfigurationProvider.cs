@@ -4,10 +4,11 @@ using Overseer.Server.Integration.Machines;
 
 namespace Overseer.RepRapFirmware;
 
-public class DuetSoftwareFrameworkMachineConfigurationProvider(IHttpClientFactory httpClientFactory)
-  : IMachineConfigurationProvider<DuetSoftwareFrameworkMachine>
+public class DuetSoftwareFrameworkMachineConfigurationProvider(Func<HttpClient> httpClientFactory) : IMachineConfigurationProvider
 {
-  public async Task<DuetSoftwareFrameworkMachine> Configure(Machine machine)
+  public string MachineType => "RepRapFirmware (SBC)";
+
+  public async Task<Machine> ConfigureAsync(Machine machine, CancellationToken cancellationToken = default)
   {
     var updatedMachine = new DuetSoftwareFrameworkMachine(machine);
 
@@ -21,7 +22,7 @@ public class DuetSoftwareFrameworkMachineConfigurationProvider(IHttpClientFactor
       Port = 80,
     }.Uri.ToString();
 
-    using var httpClient = httpClientFactory.CreateClient();
+    using var httpClient = httpClientFactory();
     var sessionKey = await GetSessionKey(httpClient, updatedMachine);
 
     if (sessionKey != null)

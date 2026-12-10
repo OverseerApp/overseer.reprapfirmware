@@ -7,7 +7,7 @@ using Overseer.Server.Integration.Machines;
 
 namespace Overseer.RepRapFirmware;
 
-public class DuetSoftwareFrameworkMachineProvider(IHttpClientFactory httpClientFactory)
+public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFactory)
   : RepRapFirmwareMachineProviderBase<DuetSoftwareFrameworkMachine>
 {
   private ClientWebSocket? _webSocket;
@@ -17,24 +17,35 @@ public class DuetSoftwareFrameworkMachineProvider(IHttpClientFactory httpClientF
 
   private static readonly JsonSerializerOptions _jsonOptions = new() { PropertyNameCaseInsensitive = true };
 
-  public override void Start<TMachine>(int _interval, TMachine machine)
+  public override string MachineType => "RepRapFirmware (SBC)";
+
+  public override ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
   {
+    ArgumentNullException.ThrowIfNull(machine);
+    ArgumentNullException.ThrowIfNull(sink);
+
     Machine = machine as DuetSoftwareFrameworkMachine ?? new DuetSoftwareFrameworkMachine(machine);
+    Sink = sink;
 
     _cancellationTokenSource?.Cancel();
     _cancellationTokenSource?.Dispose();
     _cancellationTokenSource = new CancellationTokenSource();
     _ = ConnectWebSocket(_cancellationTokenSource.Token);
+    return ValueTask.CompletedTask;
   }
 
-  public override void Stop()
+  public override ValueTask StopAsync(CancellationToken cancellationToken = default)
   {
     _cancellationTokenSource?.Cancel();
     _cancellationTokenSource?.Dispose();
     _cancellationTokenSource = null;
     _webSocket?.Dispose();
     _webSocket = null;
+    Sink = null;
+    return ValueTask.CompletedTask;
   }
+
+  public override async ValueTask DisposeAsync() => await StopAsync();
 
   protected override async Task ExecuteGCode(string command)
   {
@@ -44,7 +55,7 @@ public class DuetSoftwareFrameworkMachineProvider(IHttpClientFactory httpClientF
     if (Machine is null)
       throw new InvalidOperationException("Machine is not configured");
 
-    var httpClient = httpClientFactory.CreateClient();
+    var httpClient = httpClientFactory();
     var sessionKey = await GetSessionKey(httpClient, Machine);
 
     if (sessionKey != null)
@@ -80,7 +91,7 @@ public class DuetSoftwareFrameworkMachineProvider(IHttpClientFactory httpClientF
         _webSocket?.Dispose();
         _webSocket = new ClientWebSocket();
 
-        var httpClient = httpClientFactory.CreateClient();
+        var httpClient = httpClientFactory();
         var sessionKey = await GetSessionKey(httpClient, Machine);
         if (sessionKey == null)
         {
@@ -142,31 +153,34 @@ public class DuetSoftwareFrameworkMachineProvider(IHttpClientFactory httpClientF
 
       var nextStatus = new MachineStatus { MachineId = Machine.Id, State = MapState(model.State?.Status, _lastStatus?.State) };
 
-      if (model.Heat != null)
-      {
-        nextStatus.Temperatures = ReadTemperatures(model.Heat);
-      }
-      else
-      {
-        nextStatus.Temperatures = _lastStatus?.Temperatures ?? [];
-      }
+      var temperatures = model.Heat != null ? ReadTemperatures(model.Heat) : _lastStatus?.Temperatures ?? [];
+      nextStatus = nextStatus with { Temperatures = temperatures };
+
+      var elapsedJobTime = model.Job?.Duration ?? _lastStatus?.ElapsedJobTime ?? 0;
 
       if (nextStatus.State == MachineState.Operational || nextStatus.State == MachineState.Paused)
       {
-        nextStatus.ElapsedJobTime = model.Job?.Duration ?? _lastStatus?.ElapsedJobTime ?? 0;
         var file = model.Job?.File;
 
         if (file != null)
         {
           var extruders = model.Move?.Extruders ?? new List<Extruder>();
           var (timeRemaining, progress) = CalculateCompletion(model, extruders, file);
-          nextStatus.Progress = progress;
-          nextStatus.EstimatedTimeRemaining = timeRemaining;
+          nextStatus = nextStatus with
+          {
+            ElapsedJobTime = elapsedJobTime,
+            Progress = progress,
+            EstimatedTimeRemaining = timeRemaining,
+          };
         }
         else
         {
-          nextStatus.Progress = _lastStatus?.Progress ?? 0;
-          nextStatus.EstimatedTimeRemaining = _lastStatus?.EstimatedTimeRemaining ?? 0;
+          nextStatus = nextStatus with
+          {
+            ElapsedJobTime = elapsedJobTime,
+            Progress = _lastStatus?.Progress ?? 0,
+            EstimatedTimeRemaining = _lastStatus?.EstimatedTimeRemaining ?? 0,
+          };
         }
       }
 

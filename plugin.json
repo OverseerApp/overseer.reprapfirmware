@@ -1,0 +1,16 @@
+{
+  "id": "overseer.reprapfirmware",
+  "name": "RepRapFirmware",
+  "author": "Overseer",
+  "description": "RepRapFirmware (Duet) integration for Overseer.",
+  "license": "AGPL-3.0",
+  "githubRepository": "https://github.com/OverseerApp/overseer.reprapfirmware",
+  "version": "1.0.0",
+  "entry": "Overseer.RepRapFirmware.dll",
+  "entryType": "Overseer.RepRapFirmware.RepRapFirmwarePlugin",
+  "capabilities": "MachineProvider",
+  "contract": {
+    "min": "2.0.0",
+    "max": "2"
+  }
+}

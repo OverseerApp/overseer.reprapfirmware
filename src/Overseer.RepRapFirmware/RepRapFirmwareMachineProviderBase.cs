@@ -4,35 +4,54 @@ using Overseer.Server.Integration.Machines;
 
 namespace Overseer.RepRapFirmware;
 
-public abstract class RepRapFirmwareMachineProviderBase<TMachine> : IMachineProvider<TMachine>
+public abstract class RepRapFirmwareMachineProviderBase<TMachine> : IMachineProvider
   where TMachine : RepRapFirmwareMachine, new()
 {
   protected static readonly ILog Log = LogManager.GetLogger(typeof(RepRapFirmwareMachineProviderBase<TMachine>));
 
-  public event EventHandler<MachineStatusEventArgs>? StatusUpdated;
+  protected IMachineStatusSink? Sink;
 
   public TMachine? Machine { get; protected set; }
 
-  public abstract void Start<TMachine1>(int interval, TMachine1 machine)
-    where TMachine1 : Machine, new();
+  public abstract string MachineType { get; }
 
-  public abstract void Stop();
+  public abstract ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default);
 
-  public async Task PauseJob() => await ExecuteGCode("M25");
+  public abstract ValueTask StopAsync(CancellationToken cancellationToken = default);
 
-  public async Task ResumeJob() => await ExecuteGCode("M24");
+  public async ValueTask PauseJobAsync(CancellationToken cancellationToken = default) => await ExecuteGCode("M25");
 
-  public async Task CancelJob()
+  public async ValueTask ResumeJobAsync(CancellationToken cancellationToken = default) => await ExecuteGCode("M24");
+
+  public async ValueTask CancelJobAsync(CancellationToken cancellationToken = default)
   {
-    await PauseJob();
+    await PauseJobAsync(cancellationToken);
     await ExecuteGCode("M0");
   }
+
+  public abstract ValueTask DisposeAsync();
 
   protected abstract Task ExecuteGCode(string command);
 
   protected void OnStatusUpdated(MachineStatus status)
   {
-    StatusUpdated?.Invoke(this, new MachineStatusEventArgs(status));
+    var sink = Sink;
+    if (sink is null)
+      return;
+
+    _ = PublishAsync(sink, status);
+  }
+
+  static async Task PublishAsync(IMachineStatusSink sink, MachineStatus status)
+  {
+    try
+    {
+      await sink.PublishAsync(status);
+    }
+    catch
+    {
+      // A failed publish must not break polling or the receive loop; the next update re-emits.
+    }
   }
 
   protected static MachineState MapState(RRFMachineStatus? status, MachineState? fallback = null)

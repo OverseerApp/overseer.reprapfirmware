@@ -4,16 +4,18 @@ using Overseer.Server.Integration.Machines;
 
 namespace Overseer.RepRapFirmware;
 
-public class RepRapFirmwareMachineConfigurationProvider(IHttpClientFactory httpClientFactory) : IMachineConfigurationProvider<RepRapFirmwareMachine>
+public class RepRapFirmwareMachineConfigurationProvider(Func<HttpClient> httpClientFactory) : IMachineConfigurationProvider
 {
-  public async Task<RepRapFirmwareMachine> Configure(Machine machine)
+  public string MachineType => "RepRapFirmware (Standalone)";
+
+  public async Task<Machine> ConfigureAsync(Machine machine, CancellationToken cancellationToken = default)
   {
     var updatedMachine = new RepRapFirmwareMachine(machine);
 
     if (string.IsNullOrWhiteSpace(updatedMachine.Url))
       throw new InvalidOperationException("Machine URL is required");
 
-    var httpClient = httpClientFactory.CreateClient();
+    var httpClient = httpClientFactory();
     var password = string.IsNullOrWhiteSpace(updatedMachine.Password) ? RepRapFirmwareMachine.DefaultPassword : updatedMachine.Password;
 
     var connectUri = $"{updatedMachine.Url}/rr_connect?password={Uri.EscapeDataString(password)}&sessionKey=yes";
