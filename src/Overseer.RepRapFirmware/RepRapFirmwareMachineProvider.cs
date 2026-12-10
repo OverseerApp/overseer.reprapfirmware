@@ -166,7 +166,8 @@ public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
 
   protected override async Task ExecuteGCode(string command)
   {
-    using var _ = await SendRequest("rr_gcode", new Dictionary<string, string> { { "gcode", command } });
+    using var response = await SendRequest("rr_gcode", new Dictionary<string, string> { { "gcode", command } });
+    response.EnsureSuccessStatusCode();
   }
 
   async Task<T?> FetchModel<T>(string? key = null, string flags = "d99fno", CancellationToken cancellation = default)
@@ -215,7 +216,7 @@ public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
     request.Headers.Add("X-Session-Key", session.SessionKey.ToString());
 
     var httpClient = httpClientFactory.CreateClient();
-    using var response = await httpClient.SendAsync(request, cancellation);
+    var response = await httpClient.SendAsync(request, cancellation);
 
     // If the request failed and we haven't retried yet, invalidate the
     // cached session and try once more with a fresh connection.

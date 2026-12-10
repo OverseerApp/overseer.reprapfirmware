@@ -25,7 +25,7 @@ public record RepRapFirmwareMachine : Machine
 
   public const string DefaultPassword = "reprap";
 
-  [MachineProperty(displayName: "URL", description: "The URL of the machine's web interface")]
+  [MachineProperty(displayName: "URL", description: "The URL of the machine's web interface", displayType: MachinePropertyDisplayType.SetupOnly)]
   public string? Url
   {
     get => GetProperty<string?>(nameof(Url));
