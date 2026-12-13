@@ -37,8 +37,8 @@ public sealed class RepRapFirmwarePlugin : IOverseerPlugin
   public IMachineProvider? CreateProvider(string machineType) =>
     machineType switch
     {
-      StandaloneType => new RepRapFirmwareMachineProvider(() => _context.CreateHttpClient()),
-      SbcType => new DuetSoftwareFrameworkMachineProvider(() => _context.CreateHttpClient()),
+      StandaloneType => new RepRapFirmwareMachineProvider(() => _context.CreateHttpClient(), _context.Logs),
+      SbcType => new DuetSoftwareFrameworkMachineProvider(() => _context.CreateHttpClient(), _context.Logs),
       _ => null,
     };
 

@@ -1,13 +1,13 @@
-using log4net;
 using Overseer.RepRapFirmware.Models;
+using Overseer.Server.Integration;
 using Overseer.Server.Integration.Machines;
 
 namespace Overseer.RepRapFirmware;
 
-public abstract class RepRapFirmwareMachineProviderBase<TMachine> : IMachineProvider
+public abstract class RepRapFirmwareMachineProviderBase<TMachine>(IPluginLogger log) : IMachineProvider
   where TMachine : RepRapFirmwareMachine, new()
 {
-  protected static readonly ILog Log = LogManager.GetLogger(typeof(RepRapFirmwareMachineProviderBase<TMachine>));
+  protected readonly IPluginLogger Log = log;
 
   protected IMachineStatusSink? Sink;
 

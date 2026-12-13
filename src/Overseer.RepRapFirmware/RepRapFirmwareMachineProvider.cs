@@ -1,12 +1,13 @@
 using System.Diagnostics;
 using System.Text.Json;
 using Overseer.RepRapFirmware.Models;
+using Overseer.Server.Integration;
 using Overseer.Server.Integration.Machines;
 
 namespace Overseer.RepRapFirmware;
 
-public class RepRapFirmwareMachineProvider(Func<HttpClient> httpClientFactory)
-  : RepRapFirmwareMachineProviderBase<RepRapFirmwareMachine>
+public class RepRapFirmwareMachineProvider(Func<HttpClient> httpClientFactory, IPluginLogger log)
+  : RepRapFirmwareMachineProviderBase<RepRapFirmwareMachine>(log)
 {
   static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
 

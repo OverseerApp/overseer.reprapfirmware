@@ -3,12 +3,13 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using Overseer.RepRapFirmware.Models;
+using Overseer.Server.Integration;
 using Overseer.Server.Integration.Machines;
 
 namespace Overseer.RepRapFirmware;
 
-public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFactory)
-  : RepRapFirmwareMachineProviderBase<DuetSoftwareFrameworkMachine>
+public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFactory, IPluginLogger log)
+  : RepRapFirmwareMachineProviderBase<DuetSoftwareFrameworkMachine>(log)
 {
   private ClientWebSocket? _webSocket;
   private CancellationTokenSource? _cancellationTokenSource;
