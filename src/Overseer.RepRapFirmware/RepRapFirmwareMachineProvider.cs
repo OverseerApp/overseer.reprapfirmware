@@ -24,11 +24,20 @@ public class RepRapFirmwareMachineProvider(Func<HttpClient> httpClientFactory, I
 
   public override string MachineType => "RepRapFirmware (Standalone)";
 
-  public override ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
+  public override async ValueTask StartAsync(
+    Machine machine,
+    int intervalMs,
+    IMachineStatusSink sink,
+    CancellationToken cancellationToken = default
+  )
   {
     ObjectDisposedException.ThrowIf(_disposed, this);
     ArgumentNullException.ThrowIfNull(machine);
     ArgumentNullException.ThrowIfNull(sink);
+
+    // Stop first so a cancelled start cannot leave a timer or poll running behind.
+    await StopAsync(cancellationToken);
+    cancellationToken.ThrowIfCancellationRequested();
 
     Machine = machine as RepRapFirmwareMachine ?? new RepRapFirmwareMachine(machine);
     Sink = sink;
@@ -60,20 +69,38 @@ public class RepRapFirmwareMachineProvider(Func<HttpClient> httpClientFactory, I
       }
     };
     _timer.Start();
-
-    return ValueTask.CompletedTask;
   }
 
-  public override ValueTask StopAsync(CancellationToken cancellationToken = default)
+  public override async ValueTask StopAsync(CancellationToken cancellationToken = default)
   {
     _timer?.Dispose();
     _timer = null;
     _cancellation?.Cancel();
-    _cancellation?.Dispose();
-    _cancellation = null;
     _cachedSession = null;
     Sink = null;
-    return ValueTask.CompletedTask;
+
+    // Let the in-flight poll abandon and finish before its resources go away, then drain anything it
+    // queued for the sink.
+    try
+    {
+      await _pollLock.WaitAsync(CancellationToken.None);
+    }
+    catch (ObjectDisposedException)
+    {
+      return;
+    }
+
+    try
+    {
+      _cancellation?.Dispose();
+      _cancellation = null;
+    }
+    finally
+    {
+      _pollLock.Release();
+    }
+
+    await DrainPublicationsAsync();
   }
 
   public override async ValueTask DisposeAsync()
@@ -118,6 +145,10 @@ public class RepRapFirmwareMachineProvider(Func<HttpClient> httpClientFactory, I
         _stopwatch.Stop();
 
         OnStatusUpdated(status);
+      }
+      catch (OperationCanceledException)
+      {
+        // Shutdown cancelled this cycle; nothing to report.
       }
       catch (Exception ex)
       {
@@ -177,9 +208,13 @@ public class RepRapFirmwareMachineProvider(Func<HttpClient> httpClientFactory, I
     return status;
   }
 
-  protected override async Task ExecuteGCode(string command)
+  protected override async Task ExecuteGCode(string command, CancellationToken cancellationToken)
   {
-    using var response = await SendRequest("rr_gcode", new Dictionary<string, string> { { "gcode", command } });
+    using var response = await SendRequest(
+      "rr_gcode",
+      new Dictionary<string, string> { { "gcode", command } },
+      cancellation: cancellationToken
+    );
     response.EnsureSuccessStatusCode();
   }
 

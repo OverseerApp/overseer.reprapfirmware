@@ -11,6 +11,10 @@ public abstract class RepRapFirmwareMachineProviderBase<TMachine>(IPluginLogger 
 
   protected IMachineStatusSink? Sink;
 
+  readonly Lock _publishGate = new();
+
+  Task _publication = Task.CompletedTask;
+
   public TMachine? Machine { get; protected set; }
 
   public abstract string MachineType { get; }
@@ -19,31 +23,70 @@ public abstract class RepRapFirmwareMachineProviderBase<TMachine>(IPluginLogger 
 
   public abstract ValueTask StopAsync(CancellationToken cancellationToken = default);
 
-  public async ValueTask PauseJobAsync(CancellationToken cancellationToken = default) => await ExecuteGCode("M25");
+  public async ValueTask PauseJobAsync(CancellationToken cancellationToken = default) => await ExecuteGCode("M25", cancellationToken);
 
-  public async ValueTask ResumeJobAsync(CancellationToken cancellationToken = default) => await ExecuteGCode("M24");
+  public async ValueTask ResumeJobAsync(CancellationToken cancellationToken = default) => await ExecuteGCode("M24", cancellationToken);
 
   public async ValueTask CancelJobAsync(CancellationToken cancellationToken = default)
   {
     await PauseJobAsync(cancellationToken);
-    await ExecuteGCode("M0");
+    await ExecuteGCode("M0", cancellationToken);
   }
 
   public abstract ValueTask DisposeAsync();
 
-  protected abstract Task ExecuteGCode(string command);
+  protected abstract Task ExecuteGCode(string command, CancellationToken cancellationToken);
 
+  /// <summary>
+  /// Queues a status for publication. Publications are chained so an asynchronous sink cannot commit
+  /// a newer status ahead of an older one, and the chain is tracked so shutdown can drain it.
+  /// </summary>
   protected void OnStatusUpdated(MachineStatus status)
   {
     var sink = Sink;
     if (sink is null)
       return;
 
-    _ = PublishAsync(sink, status);
+    lock (_publishGate)
+    {
+      _publication = PublishAsync(sink, status, _publication);
+    }
   }
 
-  static async Task PublishAsync(IMachineStatusSink sink, MachineStatus status)
+  /// <summary>
+  /// Awaits every publication queued so far. Call after clearing <see cref="Sink"/> so nothing can
+  /// publish to a sink the host has already released.
+  /// </summary>
+  protected async Task DrainPublicationsAsync()
   {
+    Task pending;
+    lock (_publishGate)
+    {
+      pending = _publication;
+      _publication = Task.CompletedTask;
+    }
+
+    try
+    {
+      await pending;
+    }
+    catch (Exception ex)
+    {
+      Log.Error("Failed draining pending status publications", ex);
+    }
+  }
+
+  static async Task PublishAsync(IMachineStatusSink sink, MachineStatus status, Task previous)
+  {
+    try
+    {
+      await previous;
+    }
+    catch
+    {
+      // The previous publication already reported its own failure.
+    }
+
     try
     {
       await sink.PublishAsync(status);

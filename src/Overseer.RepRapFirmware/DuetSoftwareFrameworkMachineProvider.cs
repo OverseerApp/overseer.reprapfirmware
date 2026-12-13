@@ -13,6 +13,7 @@ public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFac
 {
   private ClientWebSocket? _webSocket;
   private CancellationTokenSource? _cancellationTokenSource;
+  private Task _connectionTask = Task.CompletedTask;
   private MachineStatus? _lastStatus;
   private readonly Lock _statusLock = new();
 
@@ -31,24 +32,43 @@ public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFac
     _cancellationTokenSource?.Cancel();
     _cancellationTokenSource?.Dispose();
     _cancellationTokenSource = new CancellationTokenSource();
-    _ = ConnectWebSocket(_cancellationTokenSource.Token);
+    _connectionTask = ConnectWebSocket(_cancellationTokenSource.Token);
     return ValueTask.CompletedTask;
   }
 
-  public override ValueTask StopAsync(CancellationToken cancellationToken = default)
+  public override async ValueTask StopAsync(CancellationToken cancellationToken = default)
   {
     _cancellationTokenSource?.Cancel();
-    _cancellationTokenSource?.Dispose();
-    _cancellationTokenSource = null;
     _webSocket?.Dispose();
     _webSocket = null;
     Sink = null;
-    return ValueTask.CompletedTask;
+
+    // Await the receive loop before releasing its cancellation source so no publication can outlive
+    // shutdown, then drain anything it queued.
+    try
+    {
+      await _connectionTask;
+    }
+    catch (OperationCanceledException)
+    {
+    }
+    catch (Exception ex)
+    {
+      Log.Error("RepRapFirmware WebSocket loop did not stop cleanly", ex);
+    }
+    finally
+    {
+      _connectionTask = Task.CompletedTask;
+      _cancellationTokenSource?.Dispose();
+      _cancellationTokenSource = null;
+    }
+
+    await DrainPublicationsAsync();
   }
 
   public override async ValueTask DisposeAsync() => await StopAsync();
 
-  protected override async Task ExecuteGCode(string command)
+  protected override async Task ExecuteGCode(string command, CancellationToken cancellationToken)
   {
     if (string.IsNullOrWhiteSpace(command))
       throw new ArgumentException("Command cannot be null or empty.", nameof(command));
@@ -56,8 +76,10 @@ public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFac
     if (Machine is null)
       throw new InvalidOperationException("Machine is not configured");
 
+    cancellationToken.ThrowIfCancellationRequested();
+
     var httpClient = httpClientFactory();
-    var sessionKey = await GetSessionKey(httpClient, Machine);
+    var sessionKey = await GetSessionKey(httpClient, Machine, cancellationToken);
 
     if (sessionKey != null)
     {
@@ -67,14 +89,19 @@ public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFac
 
     var uri = new UriBuilder(Machine.Url!) { Path = "machine/code", Query = "async=true" }.Uri.ToString();
     var content = new StringContent(command, Encoding.UTF8, "text/plain");
-    await httpClient.PostAsync(uri, content);
+    await httpClient.PostAsync(uri, content, cancellationToken);
   }
 
-  private static async Task<string?> GetSessionKey(HttpClient client, DuetSoftwareFrameworkMachine machine)
+  private static async Task<string?> GetSessionKey(
+    HttpClient client,
+    DuetSoftwareFrameworkMachine machine,
+    CancellationToken cancellationToken
+  )
   {
     var password = string.IsNullOrWhiteSpace(machine.Password) ? RepRapFirmwareMachine.DefaultPassword : machine.Password;
     var connection = await client.GetFromJsonAsync<MachineConnectResponse>(
-      new UriBuilder(machine.Url!) { Path = "machine/connect", Query = $"password={password}" }.Uri
+      new UriBuilder(machine.Url!) { Path = "machine/connect", Query = $"password={password}" }.Uri,
+      cancellationToken
     );
 
     return connection?.SessionKey;
@@ -93,7 +120,7 @@ public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFac
         _webSocket = new ClientWebSocket();
 
         var httpClient = httpClientFactory();
-        var sessionKey = await GetSessionKey(httpClient, Machine);
+        var sessionKey = await GetSessionKey(httpClient, Machine, cancellationToken);
         if (sessionKey == null)
         {
           await Task.Delay(5000, cancellationToken);
