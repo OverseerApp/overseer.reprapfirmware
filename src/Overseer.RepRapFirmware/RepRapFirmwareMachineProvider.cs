@@ -1,13 +1,13 @@
 using System.Diagnostics;
 using System.Text.Json;
 using Overseer.RepRapFirmware.Models;
+using Overseer.Server.Integration;
 using Overseer.Server.Integration.Machines;
 
 namespace Overseer.RepRapFirmware;
 
-public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
-  : RepRapFirmwareMachineProviderBase<RepRapFirmwareMachine>,
-    IDisposable
+public class RepRapFirmwareMachineProvider(Func<HttpClient> httpClientFactory, IPluginLogger log)
+  : RepRapFirmwareMachineProviderBase<RepRapFirmwareMachine>(log)
 {
   static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
 
@@ -22,16 +22,34 @@ public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
   const int MaxExceptionCount = 5;
   const int ExceptionBackoffMinutes = 2;
 
-  public override void Start<TMachine>(int interval, TMachine machine)
+  // Bounds a single status cycle so a stalled request cannot hold the poll lock open indefinitely.
+  static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(30);
+
+  public override string MachineType => "RepRapFirmware (Standalone)";
+
+  public override async ValueTask StartAsync(
+    Machine machine,
+    int intervalMs,
+    IMachineStatusSink sink,
+    CancellationToken cancellationToken = default
+  )
   {
     ObjectDisposedException.ThrowIf(_disposed, this);
+    ArgumentNullException.ThrowIfNull(machine);
+    ArgumentNullException.ThrowIfNull(sink);
+
+    // Stop first so a cancelled start cannot leave a timer or poll running behind.
+    await StopAsync(cancellationToken);
+    cancellationToken.ThrowIfCancellationRequested();
 
     Machine = machine as RepRapFirmwareMachine ?? new RepRapFirmwareMachine(machine);
+    Sink = sink;
 
     _cachedSession = null;
+    _cancellation = new CancellationTokenSource();
 
     _timer?.Dispose();
-    _timer = new(interval) { AutoReset = false };
+    _timer = new(intervalMs) { AutoReset = false };
     _timer.Elapsed += async (sender, args) =>
     {
       try
@@ -57,26 +75,46 @@ public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
     _timer.Start();
   }
 
-  public override void Stop()
+  public override async ValueTask StopAsync(CancellationToken cancellationToken = default)
   {
     _timer?.Dispose();
     _timer = null;
     _cancellation?.Cancel();
-    _cancellation?.Dispose();
-    _cancellation = null;
     _cachedSession = null;
+    Sink = null;
+
+    // Let the in-flight poll abandon and finish before its resources go away, then drain anything it
+    // queued for the sink.
+    try
+    {
+      await _pollLock.WaitAsync(CancellationToken.None);
+    }
+    catch (ObjectDisposedException)
+    {
+      return;
+    }
+
+    try
+    {
+      _cancellation?.Dispose();
+      _cancellation = null;
+    }
+    finally
+    {
+      _pollLock.Release();
+    }
+
+    await DrainPublicationsAsync();
   }
 
-  public void Dispose()
+  public override async ValueTask DisposeAsync()
   {
     if (_disposed)
       return;
+
+    await StopAsync();
     _disposed = true;
-
-    Stop();
     _pollLock.Dispose();
-
-    GC.SuppressFinalize(this);
   }
 
   async Task Poll()
@@ -99,18 +137,42 @@ public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
         OnStatusUpdated(new MachineStatus { MachineId = Machine.Id });
       }
 
+      // The session source is created once per StartAsync and only ever cancelled by StopAsync, so a
+      // shutdown that lands while this cycle is starting can still reach these requests. Replacing it
+      // here let a stop cancel a source this poll was about to discard, leaving the replacement request
+      // running uncancellable.
+      var session = _cancellation;
+      if (session is null || session.IsCancellationRequested)
+        return;
+
       try
       {
-        // Cancel any in-flight requests from a previous cycle that may have stalled
-        _cancellation?.Cancel();
-        _cancellation?.Dispose();
-        _cancellation = new CancellationTokenSource();
+        // The linked child only bounds this cycle's own requests.
+        using var cycle = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
+        cycle.CancelAfter(RequestTimeout);
 
-        var status = await AcquireStatus(_cancellation.Token);
+        var status = await AcquireStatus(cycle.Token);
         _exceptionCount = 0;
         _stopwatch.Stop();
 
         OnStatusUpdated(status);
+      }
+      catch (OperationCanceledException) when (session.IsCancellationRequested)
+      {
+        // Shutdown cancelled this cycle; nothing to report.
+      }
+      catch (OperationCanceledException)
+      {
+        // The per-cycle deadline expired; count it like any other failure so backoff applies.
+        Log.Warn("Timed out acquiring machine status");
+        _cachedSession = null;
+
+        if (++_exceptionCount >= MaxExceptionCount)
+        {
+          _stopwatch.Restart();
+          Log.Error("Max consecutive failure count reached, throttling updates");
+        }
+        OnStatusUpdated(new MachineStatus { MachineId = Machine.Id });
       }
       catch (Exception ex)
       {
@@ -142,31 +204,42 @@ public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
     if (model == null)
       return status;
 
-    status.State = MapState(model.State?.Status);
-
-    if (model.Heat != null)
-      status.Temperatures = ReadTemperatures(model.Heat);
+    var state = MapState(model.State?.Status);
+    var temperatures = model.Heat != null ? ReadTemperatures(model.Heat) : status.Temperatures;
+    status = status with { State = state, Temperatures = temperatures };
 
     if (status.State == MachineState.Operational || status.State == MachineState.Paused)
     {
       var extruders = await FetchModel<List<Extruder>>("move.extruders", string.Empty, cancellation);
-      status.ElapsedJobTime = model.Job?.Duration ?? 0;
       var file = await FetchModel<GCodeFileInfo>("job.file", string.Empty, cancellation);
 
       if (extruders != null)
       {
         var (timeRemaining, progress) = CalculateCompletion(model, extruders, file);
-        status.Progress = progress;
-        status.EstimatedTimeRemaining = timeRemaining;
+        status = status with
+        {
+          ElapsedJobTime = model.Job?.Duration ?? 0,
+          Progress = progress,
+          EstimatedTimeRemaining = timeRemaining,
+        };
+      }
+      else
+      {
+        status = status with { ElapsedJobTime = model.Job?.Duration ?? 0 };
       }
     }
 
     return status;
   }
 
-  protected override async Task ExecuteGCode(string command)
+  protected override async Task ExecuteGCode(string command, CancellationToken cancellationToken)
   {
-    using var _ = await SendRequest("rr_gcode", new Dictionary<string, string> { { "gcode", command } });
+    using var response = await SendRequest(
+      "rr_gcode",
+      new Dictionary<string, string> { { "gcode", command } },
+      cancellation: cancellationToken
+    );
+    response.EnsureSuccessStatusCode();
   }
 
   async Task<T?> FetchModel<T>(string? key = null, string flags = "d99fno", CancellationToken cancellation = default)
@@ -214,8 +287,8 @@ public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
     using var request = new HttpRequestMessage(HttpMethod.Get, uriBuilder.Uri);
     request.Headers.Add("X-Session-Key", session.SessionKey.ToString());
 
-    var httpClient = httpClientFactory.CreateClient();
-    using var response = await httpClient.SendAsync(request, cancellation);
+    var httpClient = httpClientFactory();
+    var response = await httpClient.SendAsync(request, cancellation);
 
     // If the request failed and we haven't retried yet, invalidate the
     // cached session and try once more with a fresh connection.
@@ -246,7 +319,7 @@ public class RepRapFirmwareMachineProvider(IHttpClientFactory httpClientFactory)
 
     // Password must be in the query string per the RRF HTTP API specification
     var connectUri = $"{Machine.Url}/rr_connect?password={Uri.EscapeDataString(password)}&sessionKey=yes";
-    var httpClient = httpClientFactory.CreateClient();
+    var httpClient = httpClientFactory();
     var connectResponseStr = await httpClient.GetStringAsync(connectUri, cancellation);
     var connectResponse = JsonSerializer.Deserialize<ConnectResponse>(connectResponseStr, JsonOptions);
 

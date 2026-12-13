@@ -4,20 +4,22 @@ using Overseer.Server.Integration.Machines;
 
 namespace Overseer.RepRapFirmware;
 
-public class RepRapFirmwareMachineConfigurationProvider(IHttpClientFactory httpClientFactory) : IMachineConfigurationProvider<RepRapFirmwareMachine>
+public class RepRapFirmwareMachineConfigurationProvider(Func<HttpClient> httpClientFactory) : IMachineConfigurationProvider
 {
-  public async Task<RepRapFirmwareMachine> Configure(Machine machine)
+  public string MachineType => "RepRapFirmware (Standalone)";
+
+  public async Task<Machine> ConfigureAsync(Machine machine, CancellationToken cancellationToken = default)
   {
     var updatedMachine = new RepRapFirmwareMachine(machine);
 
     if (string.IsNullOrWhiteSpace(updatedMachine.Url))
       throw new InvalidOperationException("Machine URL is required");
 
-    var httpClient = httpClientFactory.CreateClient();
+    var httpClient = httpClientFactory();
     var password = string.IsNullOrWhiteSpace(updatedMachine.Password) ? RepRapFirmwareMachine.DefaultPassword : updatedMachine.Password;
 
     var connectUri = $"{updatedMachine.Url}/rr_connect?password={Uri.EscapeDataString(password)}&sessionKey=yes";
-    var connectResponseStr = await httpClient.GetStringAsync(connectUri);
+    var connectResponseStr = await httpClient.GetStringAsync(connectUri, cancellationToken);
     var connectResponse = JsonSerializer.Deserialize<ConnectResponse>(
       connectResponseStr,
       new JsonSerializerOptions { PropertyNameCaseInsensitive = true }
@@ -29,8 +31,22 @@ public class RepRapFirmwareMachineConfigurationProvider(IHttpClientFactory httpC
     if (connectResponse.Err != 0)
       throw new InvalidOperationException($"Failed to connect to machine: rr_connect returned error code {connectResponse.Err}.");
 
-    var tools = await FetchModel<IEnumerable<Tool>>(httpClient, updatedMachine.Url, connectResponse.SessionKey, "tools", string.Empty);
-    var heat = await FetchModel<Heat>(httpClient, updatedMachine.Url, connectResponse.SessionKey, "heat", string.Empty);
+    var tools = await FetchModel<IEnumerable<Tool>>(
+      httpClient,
+      updatedMachine.Url,
+      connectResponse.SessionKey,
+      "tools",
+      string.Empty,
+      cancellationToken
+    );
+    var heat = await FetchModel<Heat>(
+      httpClient,
+      updatedMachine.Url,
+      connectResponse.SessionKey,
+      "heat",
+      string.Empty,
+      cancellationToken
+    );
 
     if (tools == null || heat == null)
       throw new InvalidOperationException("Failed to connect to machine");
@@ -49,7 +65,14 @@ public class RepRapFirmwareMachineConfigurationProvider(IHttpClientFactory httpC
     return updatedMachine;
   }
 
-  static async Task<T?> FetchModel<T>(HttpClient httpClient, string url, long sessionKey, string? key = null, string flags = "d99fno")
+  static async Task<T?> FetchModel<T>(
+    HttpClient httpClient,
+    string url,
+    long sessionKey,
+    string? key = null,
+    string flags = "d99fno",
+    CancellationToken cancellationToken = default
+  )
   {
     var query = new Dictionary<string, string> { { "flags", flags } };
     if (!string.IsNullOrWhiteSpace(key))
@@ -65,10 +88,10 @@ public class RepRapFirmwareMachineConfigurationProvider(IHttpClientFactory httpC
     using var request = new HttpRequestMessage(HttpMethod.Get, uriBuilder.Uri);
     request.Headers.Add("X-Session-Key", sessionKey.ToString());
 
-    using var response = await httpClient.SendAsync(request);
+    using var response = await httpClient.SendAsync(request, cancellationToken);
     response.EnsureSuccessStatusCode();
 
-    var content = await response.Content.ReadAsStringAsync();
+    var content = await response.Content.ReadAsStringAsync(cancellationToken);
     if (string.IsNullOrWhiteSpace(content))
       return default;
 

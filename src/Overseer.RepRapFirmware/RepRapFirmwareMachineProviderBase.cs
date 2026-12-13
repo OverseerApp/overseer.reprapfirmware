@@ -1,38 +1,127 @@
-using log4net;
 using Overseer.RepRapFirmware.Models;
+using Overseer.Server.Integration;
 using Overseer.Server.Integration.Machines;
 
 namespace Overseer.RepRapFirmware;
 
-public abstract class RepRapFirmwareMachineProviderBase<TMachine> : IMachineProvider<TMachine>
+public abstract class RepRapFirmwareMachineProviderBase<TMachine>(IPluginLogger log) : IMachineProvider
   where TMachine : RepRapFirmwareMachine, new()
 {
-  protected static readonly ILog Log = LogManager.GetLogger(typeof(RepRapFirmwareMachineProviderBase<TMachine>));
+  protected readonly IPluginLogger Log = log;
 
-  public event EventHandler<MachineStatusEventArgs>? StatusUpdated;
+  protected IMachineStatusSink? Sink;
+
+  readonly Lock _publishGate = new();
+
+  Task _publication = Task.CompletedTask;
+
+  // The last status the sink actually accepted. Suppression is keyed on this rather than on the last
+  // status generated, so a publication that failed stays eligible for the next update to re-emit.
+  MachineStatus? _lastPublished;
 
   public TMachine? Machine { get; protected set; }
 
-  public abstract void Start<TMachine1>(int interval, TMachine1 machine)
-    where TMachine1 : Machine, new();
+  public abstract string MachineType { get; }
 
-  public abstract void Stop();
+  public abstract ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default);
 
-  public async Task PauseJob() => await ExecuteGCode("M25");
+  public abstract ValueTask StopAsync(CancellationToken cancellationToken = default);
 
-  public async Task ResumeJob() => await ExecuteGCode("M24");
+  public async ValueTask PauseJobAsync(CancellationToken cancellationToken = default) => await ExecuteGCode("M25", cancellationToken);
 
-  public async Task CancelJob()
+  public async ValueTask ResumeJobAsync(CancellationToken cancellationToken = default) => await ExecuteGCode("M24", cancellationToken);
+
+  public async ValueTask CancelJobAsync(CancellationToken cancellationToken = default)
   {
-    await PauseJob();
-    await ExecuteGCode("M0");
+    await PauseJobAsync(cancellationToken);
+    await ExecuteGCode("M0", cancellationToken);
   }
 
-  protected abstract Task ExecuteGCode(string command);
+  public abstract ValueTask DisposeAsync();
 
+  protected abstract Task ExecuteGCode(string command, CancellationToken cancellationToken);
+
+  /// <summary>
+  /// Queues a status for publication. Publications are chained so an asynchronous sink cannot commit
+  /// a newer status ahead of an older one, and the chain is tracked so shutdown can drain it.
+  /// </summary>
   protected void OnStatusUpdated(MachineStatus status)
   {
-    StatusUpdated?.Invoke(this, new MachineStatusEventArgs(status));
+    var sink = Sink;
+    if (sink is null)
+      return;
+
+    lock (_publishGate)
+    {
+      _publication = PublishAsync(sink, status, _publication);
+    }
+  }
+
+  /// <summary>
+  /// True when <paramref name="status"/> is identical to the last status the sink accepted. Compare
+  /// against this rather than the last status generated: a publication that failed never becomes the
+  /// published one, so the next update re-emits it instead of being suppressed as a duplicate.
+  /// </summary>
+  protected bool IsAlreadyPublished(MachineStatus status)
+  {
+    lock (_publishGate)
+    {
+      return _lastPublished?.Equals(status) ?? false;
+    }
+  }
+
+  /// <summary>
+  /// Awaits every publication queued so far. Call after clearing <see cref="Sink"/> so nothing can
+  /// publish to a sink the host has already released.
+  /// </summary>
+  protected async Task DrainPublicationsAsync()
+  {
+    Task pending;
+    lock (_publishGate)
+    {
+      pending = _publication;
+      _publication = Task.CompletedTask;
+
+      // A new session starts with a fresh sink, so nothing has been delivered to it yet.
+      _lastPublished = null;
+    }
+
+    try
+    {
+      await pending;
+    }
+    catch (Exception ex)
+    {
+      Log.Error("Failed draining pending status publications", ex);
+    }
+  }
+
+  async Task PublishAsync(IMachineStatusSink sink, MachineStatus status, Task previous)
+  {
+    try
+    {
+      await previous;
+    }
+    catch
+    {
+      // The previous publication already reported its own failure.
+    }
+
+    try
+    {
+      await sink.PublishAsync(status);
+
+      lock (_publishGate)
+      {
+        _lastPublished = status;
+      }
+    }
+    catch (Exception ex)
+    {
+      // A failed publish must not break polling or the receive loop. Leaving _lastPublished alone
+      // keeps this status eligible so the next update re-emits it instead of being suppressed.
+      Log.Error("Failed to publish machine status; it will be re-emitted", ex);
+    }
   }
 
   protected static MachineState MapState(RRFMachineStatus? status, MachineState? fallback = null)

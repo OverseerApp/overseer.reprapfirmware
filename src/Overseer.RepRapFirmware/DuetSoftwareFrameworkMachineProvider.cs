@@ -3,40 +3,75 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using Overseer.RepRapFirmware.Models;
+using Overseer.Server.Integration;
 using Overseer.Server.Integration.Machines;
 
 namespace Overseer.RepRapFirmware;
 
-public class DuetSoftwareFrameworkMachineProvider(IHttpClientFactory httpClientFactory)
-  : RepRapFirmwareMachineProviderBase<DuetSoftwareFrameworkMachine>
+public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFactory, IPluginLogger log)
+  : RepRapFirmwareMachineProviderBase<DuetSoftwareFrameworkMachine>(log)
 {
   private ClientWebSocket? _webSocket;
   private CancellationTokenSource? _cancellationTokenSource;
+  private Task _connectionTask = Task.CompletedTask;
   private MachineStatus? _lastStatus;
   private readonly Lock _statusLock = new();
 
   private static readonly JsonSerializerOptions _jsonOptions = new() { PropertyNameCaseInsensitive = true };
 
-  public override void Start<TMachine>(int _interval, TMachine machine)
+  public override string MachineType => "RepRapFirmware (SBC)";
+
+  public override async ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
   {
+    ArgumentNullException.ThrowIfNull(machine);
+    ArgumentNullException.ThrowIfNull(sink);
+    // Drain the previous loop before Machine, Sink and the socket are replaced. Otherwise the old
+    // receive loop can publish to the new sink or touch the replacement socket.
+    await StopAsync(cancellationToken);
+    cancellationToken.ThrowIfCancellationRequested();
+
     Machine = machine as DuetSoftwareFrameworkMachine ?? new DuetSoftwareFrameworkMachine(machine);
+    Sink = sink;
 
     _cancellationTokenSource?.Cancel();
     _cancellationTokenSource?.Dispose();
     _cancellationTokenSource = new CancellationTokenSource();
-    _ = ConnectWebSocket(_cancellationTokenSource.Token);
+    _connectionTask = ConnectWebSocket(_cancellationTokenSource.Token);
   }
 
-  public override void Stop()
+  public override async ValueTask StopAsync(CancellationToken cancellationToken = default)
   {
     _cancellationTokenSource?.Cancel();
-    _cancellationTokenSource?.Dispose();
-    _cancellationTokenSource = null;
     _webSocket?.Dispose();
     _webSocket = null;
+    Sink = null;
+
+    // Await the receive loop before releasing its cancellation source so no publication can outlive
+    // shutdown, then drain anything it queued.
+    try
+    {
+      await _connectionTask;
+    }
+    catch (OperationCanceledException)
+    {
+    }
+    catch (Exception ex)
+    {
+      Log.Error("RepRapFirmware WebSocket loop did not stop cleanly", ex);
+    }
+    finally
+    {
+      _connectionTask = Task.CompletedTask;
+      _cancellationTokenSource?.Dispose();
+      _cancellationTokenSource = null;
+    }
+
+    await DrainPublicationsAsync();
   }
 
-  protected override async Task ExecuteGCode(string command)
+  public override async ValueTask DisposeAsync() => await StopAsync();
+
+  protected override async Task ExecuteGCode(string command, CancellationToken cancellationToken)
   {
     if (string.IsNullOrWhiteSpace(command))
       throw new ArgumentException("Command cannot be null or empty.", nameof(command));
@@ -44,8 +79,10 @@ public class DuetSoftwareFrameworkMachineProvider(IHttpClientFactory httpClientF
     if (Machine is null)
       throw new InvalidOperationException("Machine is not configured");
 
-    var httpClient = httpClientFactory.CreateClient();
-    var sessionKey = await GetSessionKey(httpClient, Machine);
+    cancellationToken.ThrowIfCancellationRequested();
+
+    var httpClient = httpClientFactory();
+    var sessionKey = await GetSessionKey(httpClient, Machine, cancellationToken);
 
     if (sessionKey != null)
     {
@@ -55,14 +92,19 @@ public class DuetSoftwareFrameworkMachineProvider(IHttpClientFactory httpClientF
 
     var uri = new UriBuilder(Machine.Url!) { Path = "machine/code", Query = "async=true" }.Uri.ToString();
     var content = new StringContent(command, Encoding.UTF8, "text/plain");
-    await httpClient.PostAsync(uri, content);
+    await httpClient.PostAsync(uri, content, cancellationToken);
   }
 
-  private static async Task<string?> GetSessionKey(HttpClient client, DuetSoftwareFrameworkMachine machine)
+  private static async Task<string?> GetSessionKey(
+    HttpClient client,
+    DuetSoftwareFrameworkMachine machine,
+    CancellationToken cancellationToken
+  )
   {
     var password = string.IsNullOrWhiteSpace(machine.Password) ? RepRapFirmwareMachine.DefaultPassword : machine.Password;
     var connection = await client.GetFromJsonAsync<MachineConnectResponse>(
-      new UriBuilder(machine.Url!) { Path = "machine/connect", Query = $"password={password}" }.Uri
+      new UriBuilder(machine.Url!) { Path = "machine/connect", Query = $"password={password}" }.Uri,
+      cancellationToken
     );
 
     return connection?.SessionKey;
@@ -80,8 +122,8 @@ public class DuetSoftwareFrameworkMachineProvider(IHttpClientFactory httpClientF
         _webSocket?.Dispose();
         _webSocket = new ClientWebSocket();
 
-        var httpClient = httpClientFactory.CreateClient();
-        var sessionKey = await GetSessionKey(httpClient, Machine);
+        var httpClient = httpClientFactory();
+        var sessionKey = await GetSessionKey(httpClient, Machine, cancellationToken);
         if (sessionKey == null)
         {
           await Task.Delay(5000, cancellationToken);
@@ -142,39 +184,42 @@ public class DuetSoftwareFrameworkMachineProvider(IHttpClientFactory httpClientF
 
       var nextStatus = new MachineStatus { MachineId = Machine.Id, State = MapState(model.State?.Status, _lastStatus?.State) };
 
-      if (model.Heat != null)
-      {
-        nextStatus.Temperatures = ReadTemperatures(model.Heat);
-      }
-      else
-      {
-        nextStatus.Temperatures = _lastStatus?.Temperatures ?? [];
-      }
+      var temperatures = model.Heat != null ? ReadTemperatures(model.Heat) : _lastStatus?.Temperatures ?? [];
+      nextStatus = nextStatus with { Temperatures = temperatures };
+
+      var elapsedJobTime = model.Job?.Duration ?? _lastStatus?.ElapsedJobTime ?? 0;
 
       if (nextStatus.State == MachineState.Operational || nextStatus.State == MachineState.Paused)
       {
-        nextStatus.ElapsedJobTime = model.Job?.Duration ?? _lastStatus?.ElapsedJobTime ?? 0;
         var file = model.Job?.File;
 
         if (file != null)
         {
           var extruders = model.Move?.Extruders ?? new List<Extruder>();
           var (timeRemaining, progress) = CalculateCompletion(model, extruders, file);
-          nextStatus.Progress = progress;
-          nextStatus.EstimatedTimeRemaining = timeRemaining;
+          nextStatus = nextStatus with
+          {
+            ElapsedJobTime = elapsedJobTime,
+            Progress = progress,
+            EstimatedTimeRemaining = timeRemaining,
+          };
         }
         else
         {
-          nextStatus.Progress = _lastStatus?.Progress ?? 0;
-          nextStatus.EstimatedTimeRemaining = _lastStatus?.EstimatedTimeRemaining ?? 0;
+          nextStatus = nextStatus with
+          {
+            ElapsedJobTime = elapsedJobTime,
+            Progress = _lastStatus?.Progress ?? 0,
+            EstimatedTimeRemaining = _lastStatus?.EstimatedTimeRemaining ?? 0,
+          };
         }
       }
 
+      if (IsAlreadyPublished(nextStatus))
+        return;
+
       lock (_statusLock)
       {
-        if (_lastStatus != null && _lastStatus.Equals(nextStatus))
-          return;
-
         _lastStatus = nextStatus;
       }
 
