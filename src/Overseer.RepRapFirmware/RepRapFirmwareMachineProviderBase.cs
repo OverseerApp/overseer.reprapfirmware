@@ -15,6 +15,10 @@ public abstract class RepRapFirmwareMachineProviderBase<TMachine>(IPluginLogger 
 
   Task _publication = Task.CompletedTask;
 
+  // The last status the sink actually accepted. Suppression is keyed on this rather than on the last
+  // status generated, so a publication that failed stays eligible for the next update to re-emit.
+  MachineStatus? _lastPublished;
+
   public TMachine? Machine { get; protected set; }
 
   public abstract string MachineType { get; }
@@ -54,6 +58,19 @@ public abstract class RepRapFirmwareMachineProviderBase<TMachine>(IPluginLogger 
   }
 
   /// <summary>
+  /// True when <paramref name="status"/> is identical to the last status the sink accepted. Compare
+  /// against this rather than the last status generated: a publication that failed never becomes the
+  /// published one, so the next update re-emits it instead of being suppressed as a duplicate.
+  /// </summary>
+  protected bool IsAlreadyPublished(MachineStatus status)
+  {
+    lock (_publishGate)
+    {
+      return _lastPublished?.Equals(status) ?? false;
+    }
+  }
+
+  /// <summary>
   /// Awaits every publication queued so far. Call after clearing <see cref="Sink"/> so nothing can
   /// publish to a sink the host has already released.
   /// </summary>
@@ -64,6 +81,9 @@ public abstract class RepRapFirmwareMachineProviderBase<TMachine>(IPluginLogger 
     {
       pending = _publication;
       _publication = Task.CompletedTask;
+
+      // A new session starts with a fresh sink, so nothing has been delivered to it yet.
+      _lastPublished = null;
     }
 
     try
@@ -76,7 +96,7 @@ public abstract class RepRapFirmwareMachineProviderBase<TMachine>(IPluginLogger 
     }
   }
 
-  static async Task PublishAsync(IMachineStatusSink sink, MachineStatus status, Task previous)
+  async Task PublishAsync(IMachineStatusSink sink, MachineStatus status, Task previous)
   {
     try
     {
@@ -90,10 +110,17 @@ public abstract class RepRapFirmwareMachineProviderBase<TMachine>(IPluginLogger 
     try
     {
       await sink.PublishAsync(status);
+
+      lock (_publishGate)
+      {
+        _lastPublished = status;
+      }
     }
-    catch
+    catch (Exception ex)
     {
-      // A failed publish must not break polling or the receive loop; the next update re-emits.
+      // A failed publish must not break polling or the receive loop. Leaving _lastPublished alone
+      // keeps this status eligible so the next update re-emits it instead of being suppressed.
+      Log.Error("Failed to publish machine status; it will be re-emitted", ex);
     }
   }
 

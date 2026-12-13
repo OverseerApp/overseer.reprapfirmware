@@ -21,10 +21,14 @@ public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFac
 
   public override string MachineType => "RepRapFirmware (SBC)";
 
-  public override ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
+  public override async ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
   {
     ArgumentNullException.ThrowIfNull(machine);
     ArgumentNullException.ThrowIfNull(sink);
+    // Drain the previous loop before Machine, Sink and the socket are replaced. Otherwise the old
+    // receive loop can publish to the new sink or touch the replacement socket.
+    await StopAsync(cancellationToken);
+    cancellationToken.ThrowIfCancellationRequested();
 
     Machine = machine as DuetSoftwareFrameworkMachine ?? new DuetSoftwareFrameworkMachine(machine);
     Sink = sink;
@@ -33,7 +37,6 @@ public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFac
     _cancellationTokenSource?.Dispose();
     _cancellationTokenSource = new CancellationTokenSource();
     _connectionTask = ConnectWebSocket(_cancellationTokenSource.Token);
-    return ValueTask.CompletedTask;
   }
 
   public override async ValueTask StopAsync(CancellationToken cancellationToken = default)
@@ -212,11 +215,11 @@ public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFac
         }
       }
 
+      if (IsAlreadyPublished(nextStatus))
+        return;
+
       lock (_statusLock)
       {
-        if (_lastStatus != null && _lastStatus.Equals(nextStatus))
-          return;
-
         _lastStatus = nextStatus;
       }
 

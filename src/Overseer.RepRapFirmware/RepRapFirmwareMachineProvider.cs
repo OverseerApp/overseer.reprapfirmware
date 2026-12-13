@@ -22,6 +22,9 @@ public class RepRapFirmwareMachineProvider(Func<HttpClient> httpClientFactory, I
   const int MaxExceptionCount = 5;
   const int ExceptionBackoffMinutes = 2;
 
+  // Bounds a single status cycle so a stalled request cannot hold the poll lock open indefinitely.
+  static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(30);
+
   public override string MachineType => "RepRapFirmware (Standalone)";
 
   public override async ValueTask StartAsync(
@@ -43,6 +46,7 @@ public class RepRapFirmwareMachineProvider(Func<HttpClient> httpClientFactory, I
     Sink = sink;
 
     _cachedSession = null;
+    _cancellation = new CancellationTokenSource();
 
     _timer?.Dispose();
     _timer = new(intervalMs) { AutoReset = false };
@@ -133,22 +137,42 @@ public class RepRapFirmwareMachineProvider(Func<HttpClient> httpClientFactory, I
         OnStatusUpdated(new MachineStatus { MachineId = Machine.Id });
       }
 
+      // The session source is created once per StartAsync and only ever cancelled by StopAsync, so a
+      // shutdown that lands while this cycle is starting can still reach these requests. Replacing it
+      // here let a stop cancel a source this poll was about to discard, leaving the replacement request
+      // running uncancellable.
+      var session = _cancellation;
+      if (session is null || session.IsCancellationRequested)
+        return;
+
       try
       {
-        // Cancel any in-flight requests from a previous cycle that may have stalled
-        _cancellation?.Cancel();
-        _cancellation?.Dispose();
-        _cancellation = new CancellationTokenSource();
+        // The linked child only bounds this cycle's own requests.
+        using var cycle = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
+        cycle.CancelAfter(RequestTimeout);
 
-        var status = await AcquireStatus(_cancellation.Token);
+        var status = await AcquireStatus(cycle.Token);
         _exceptionCount = 0;
         _stopwatch.Stop();
 
         OnStatusUpdated(status);
       }
-      catch (OperationCanceledException)
+      catch (OperationCanceledException) when (session.IsCancellationRequested)
       {
         // Shutdown cancelled this cycle; nothing to report.
+      }
+      catch (OperationCanceledException)
+      {
+        // The per-cycle deadline expired; count it like any other failure so backoff applies.
+        Log.Warn("Timed out acquiring machine status");
+        _cachedSession = null;
+
+        if (++_exceptionCount >= MaxExceptionCount)
+        {
+          _stopwatch.Restart();
+          Log.Error("Max consecutive failure count reached, throttling updates");
+        }
+        OnStatusUpdated(new MachineStatus { MachineId = Machine.Id });
       }
       catch (Exception ex)
       {

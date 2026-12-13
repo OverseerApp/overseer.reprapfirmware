@@ -32,7 +32,7 @@ public sealed class RepRapFirmwarePlugin : IOverseerPlugin
   // Releases may be prereleases ("1.2.3-beta.1"), which AssemblyVersion cannot represent, so the
   // informational version is reported instead. Its "+commit" build metadata suffix is stripped.
   static string PluginVersion() =>
-    typeof(RepRapFirmwarePlugin).GetCustomAttribute<AssemblyInformationalVersionAttribute>() is { } info
+    typeof(RepRapFirmwarePlugin).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>() is { } info
       ? info.InformationalVersion.Split('+')[0]
       : "0.0.0";
 
