@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Overseer.RepRapFirmware.Models;
+using Overseer.Server.Integration.Common;
 using Overseer.Server.Integration.Machines;
 
 namespace Overseer.RepRapFirmware;
@@ -12,28 +13,45 @@ public class RepRapFirmwareMachineConfigurationProvider(Func<HttpClient> httpCli
   {
     var updatedMachine = new RepRapFirmwareMachine(machine);
 
-    if (string.IsNullOrWhiteSpace(updatedMachine.Url))
-      throw new InvalidOperationException("Machine URL is required");
+    if (!TryNormalizeBaseUrl(updatedMachine.Url, out var baseUrl))
+      throw new OverseerException("invalid_request");
 
-    var httpClient = httpClientFactory();
+    updatedMachine.Url = baseUrl;
+
+    using var httpClient = httpClientFactory();
     var password = string.IsNullOrWhiteSpace(updatedMachine.Password) ? RepRapFirmwareMachine.DefaultPassword : updatedMachine.Password;
 
-    var connectUri = $"{updatedMachine.Url}/rr_connect?password={Uri.EscapeDataString(password)}&sessionKey=yes";
-    var connectResponseStr = await httpClient.GetStringAsync(connectUri, cancellationToken);
-    var connectResponse = JsonSerializer.Deserialize<ConnectResponse>(
-      connectResponseStr,
-      new JsonSerializerOptions { PropertyNameCaseInsensitive = true }
-    );
+    ConnectResponse? connectResponse;
+    try
+    {
+      var connectUri = $"{baseUrl.TrimEnd('/')}/rr_connect?password={Uri.EscapeDataString(password)}&sessionKey=yes";
+      var connectResponseStr = await httpClient.GetStringAsync(connectUri, cancellationToken);
+      connectResponse = JsonSerializer.Deserialize<ConnectResponse>(
+        connectResponseStr,
+        new JsonSerializerOptions { PropertyNameCaseInsensitive = true }
+      );
+    }
+    catch (OperationCanceledException)
+    {
+      throw;
+    }
+    catch (Exception ex)
+    {
+      throw new OverseerException("machine_connect_failure", ex.Message);
+    }
 
     if (connectResponse == null)
-      throw new InvalidOperationException("Failed to connect to machine");
+      throw new OverseerException("machine_connect_failure");
+
+    if (connectResponse.Err == 1)
+      throw new OverseerException("invalid_password");
 
     if (connectResponse.Err != 0)
-      throw new InvalidOperationException($"Failed to connect to machine: rr_connect returned error code {connectResponse.Err}.");
+      throw new OverseerException("machine_connect_failure", $"rr_connect returned error code {connectResponse.Err}.");
 
     var tools = await FetchModel<IEnumerable<Tool>>(
       httpClient,
-      updatedMachine.Url,
+      baseUrl,
       connectResponse.SessionKey,
       "tools",
       string.Empty,
@@ -41,7 +59,7 @@ public class RepRapFirmwareMachineConfigurationProvider(Func<HttpClient> httpCli
     );
     var heat = await FetchModel<Heat>(
       httpClient,
-      updatedMachine.Url,
+      baseUrl,
       connectResponse.SessionKey,
       "heat",
       string.Empty,
@@ -49,7 +67,7 @@ public class RepRapFirmwareMachineConfigurationProvider(Func<HttpClient> httpCli
     );
 
     if (tools == null || heat == null)
-      throw new InvalidOperationException("Failed to connect to machine");
+      throw new OverseerException("machine_connect_failure");
 
     var machineTools = new List<MachineTool>();
     machineTools.AddRange(heat.BedHeaters.Where(i => i >= 0).Select(i => new MachineTool(MachineToolType.Heater, i, "bed")));
@@ -65,6 +83,38 @@ public class RepRapFirmwareMachineConfigurationProvider(Func<HttpClient> httpCli
     return updatedMachine;
   }
 
+  internal static bool TryNormalizeBaseUrl(string? input, out string normalized)
+  {
+    normalized = string.Empty;
+    if (string.IsNullOrWhiteSpace(input))
+      return false;
+
+    var candidate = input.Trim();
+    if (!candidate.Contains(Uri.SchemeDelimiter))
+      candidate = Uri.UriSchemeHttp + Uri.SchemeDelimiter + candidate;
+
+    if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri))
+      return false;
+
+    if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+      return false;
+
+    // Endpoints are appended by string concatenation, so the query and fragment must be dropped: for
+    // "http://printer/#/dashboard" a trailing slash lands after the fragment, and rr_connect plus the
+    // password would be appended into the fragment, sending the request to "/" unauthenticated.
+    var builder = new UriBuilder(uri)
+    {
+      Query = string.Empty,
+      Fragment = string.Empty,
+    };
+
+    var path = builder.Uri.AbsolutePath;
+    builder.Path = path.EndsWith("/", StringComparison.Ordinal) ? path : path.TrimEnd('/') + "/";
+
+    normalized = builder.Uri.ToString();
+    return true;
+  }
+
   static async Task<T?> FetchModel<T>(
     HttpClient httpClient,
     string url,
@@ -78,7 +128,7 @@ public class RepRapFirmwareMachineConfigurationProvider(Func<HttpClient> httpCli
     if (!string.IsNullOrWhiteSpace(key))
       query.Add("key", key);
 
-    var uriBuilder = new UriBuilder($"{url}/rr_model");
+    var uriBuilder = new UriBuilder(new Uri(new Uri(url, UriKind.Absolute), "rr_model"));
     if (query.Count > 0)
     {
       var queryString = string.Join("&", query.Select(kvp => $"{Uri.EscapeDataString(kvp.Key)}={Uri.EscapeDataString(kvp.Value)}"));
