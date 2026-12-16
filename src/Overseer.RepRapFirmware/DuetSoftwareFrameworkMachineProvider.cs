@@ -242,21 +242,13 @@ public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFac
           var heater = m.Index >= 0 && m.Index < heaters.Count ? heaters[m.Index] : null;
           var previous = _lastStatus?.Temperatures?.GetValueOrDefault(m.Index);
 
-          if (heater?.Current is null)
-          {
-            return previous
-              ?? new MachineTemperatureStatus
-              {
-                Actual = 0,
-                Target = heater?.Active ?? 0,
-                HeaterIndex = m.Index,
-              };
-          }
-
+          // Actual and target are carried forward independently. Returning the previous status wholesale
+          // when the reading is missing discarded a new target, so { current: null, active: 0 } kept
+          // showing the old setpoint instead of reporting that the heater was switched off.
           return new MachineTemperatureStatus
           {
-            Actual = heater.Current.Value,
-            Target = heater.Active ?? previous?.Target ?? 0,
+            Actual = heater?.Current ?? previous?.Actual ?? 0,
+            Target = heater?.Active ?? previous?.Target ?? 0,
             HeaterIndex = m.Index,
           };
         })

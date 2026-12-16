@@ -99,7 +99,19 @@ public class RepRapFirmwareMachineConfigurationProvider(Func<HttpClient> httpCli
     if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
       return false;
 
-    normalized = uri.ToString().TrimEnd('/') + "/";
+    // Endpoints are appended by string concatenation, so the query and fragment must be dropped: for
+    // "http://printer/#/dashboard" a trailing slash lands after the fragment, and rr_connect plus the
+    // password would be appended into the fragment, sending the request to "/" unauthenticated.
+    var builder = new UriBuilder(uri)
+    {
+      Query = string.Empty,
+      Fragment = string.Empty,
+    };
+
+    var path = builder.Uri.AbsolutePath;
+    builder.Path = path.EndsWith("/", StringComparison.Ordinal) ? path : path.TrimEnd('/') + "/";
+
+    normalized = builder.Uri.ToString();
     return true;
   }
 
