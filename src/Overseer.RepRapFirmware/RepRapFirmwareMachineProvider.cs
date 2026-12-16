@@ -277,7 +277,8 @@ public class RepRapFirmwareMachineProvider(Func<HttpClient> httpClientFactory, I
     var password = string.IsNullOrWhiteSpace(Machine.Password) ? RepRapFirmwareMachine.DefaultPassword : Machine.Password;
     var session = await GetOrCreateSession(password, cancellation);
 
-    var uriBuilder = new UriBuilder($"{Machine.Url}/{resource}");
+    var baseUrl = Machine.Url!.TrimEnd('/');
+    var uriBuilder = new UriBuilder($"{baseUrl}/{resource}");
     if (query != null && query.Count > 0)
     {
       var queryString = string.Join("&", query.Select(kvp => $"{Uri.EscapeDataString(kvp.Key)}={Uri.EscapeDataString(kvp.Value)}"));
@@ -287,7 +288,7 @@ public class RepRapFirmwareMachineProvider(Func<HttpClient> httpClientFactory, I
     using var request = new HttpRequestMessage(HttpMethod.Get, uriBuilder.Uri);
     request.Headers.Add("X-Session-Key", session.SessionKey.ToString());
 
-    var httpClient = httpClientFactory();
+    using var httpClient = httpClientFactory();
     var response = await httpClient.SendAsync(request, cancellation);
 
     // If the request failed and we haven't retried yet, invalidate the
@@ -318,8 +319,8 @@ public class RepRapFirmwareMachineProvider(Func<HttpClient> httpClientFactory, I
       throw new InvalidOperationException("Machine is not configured");
 
     // Password must be in the query string per the RRF HTTP API specification
-    var connectUri = $"{Machine.Url}/rr_connect?password={Uri.EscapeDataString(password)}&sessionKey=yes";
-    var httpClient = httpClientFactory();
+    var connectUri = $"{Machine.Url!.TrimEnd('/')}/rr_connect?password={Uri.EscapeDataString(password)}&sessionKey=yes";
+    using var httpClient = httpClientFactory();
     var connectResponseStr = await httpClient.GetStringAsync(connectUri, cancellation);
     var connectResponse = JsonSerializer.Deserialize<ConnectResponse>(connectResponseStr, JsonOptions);
 

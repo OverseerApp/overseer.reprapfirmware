@@ -1,5 +1,7 @@
+using System.Net;
 using System.Net.Http.Json;
 using Overseer.RepRapFirmware.Models;
+using Overseer.Server.Integration.Common;
 using Overseer.Server.Integration.Machines;
 
 namespace Overseer.RepRapFirmware;
@@ -12,18 +14,29 @@ public class DuetSoftwareFrameworkMachineConfigurationProvider(Func<HttpClient> 
   {
     var updatedMachine = new DuetSoftwareFrameworkMachine(machine);
 
-    if (string.IsNullOrWhiteSpace(updatedMachine.Url))
-      throw new InvalidOperationException("Machine URL is required");
+    if (!RepRapFirmwareMachineConfigurationProvider.TryNormalizeBaseUrl(updatedMachine.Url, out var baseUrl))
+      throw new OverseerException("invalid_request");
 
-    updatedMachine.Url = new UriBuilder(updatedMachine.Url)
-    {
-      Path = "/",
-      Scheme = "http",
-      Port = 80,
-    }.Uri.ToString();
+    updatedMachine.Url = baseUrl;
 
     using var httpClient = httpClientFactory();
-    var sessionKey = await GetSessionKey(httpClient, updatedMachine, cancellationToken);
+    string? sessionKey;
+    try
+    {
+      sessionKey = await GetSessionKey(httpClient, updatedMachine, cancellationToken);
+    }
+    catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+    {
+      throw new OverseerException("invalid_password");
+    }
+    catch (OperationCanceledException)
+    {
+      throw;
+    }
+    catch (Exception ex)
+    {
+      throw new OverseerException("machine_connect_failure", ex.Message);
+    }
 
     if (sessionKey != null)
     {
@@ -31,17 +44,37 @@ public class DuetSoftwareFrameworkMachineConfigurationProvider(Func<HttpClient> 
       httpClient.DefaultRequestHeaders.Add("X-Session-Key", sessionKey);
     }
 
-    updatedMachine.WebSocketUri = new UriBuilder(updatedMachine.Url) { Path = "machine", Scheme = "ws" }.Uri.ToString();
+    var parsedBase = new Uri(baseUrl, UriKind.Absolute);
+    var wsScheme = parsedBase.Scheme == Uri.UriSchemeHttps ? Uri.UriSchemeWss : Uri.UriSchemeWs;
+    var basePath = parsedBase.AbsolutePath.TrimEnd('/');
+    updatedMachine.WebSocketUri = new UriBuilder(parsedBase)
+    {
+      Scheme = wsScheme,
+      Path = basePath + "/machine",
+    }.Uri.ToString();
 
-    var model = await httpClient.GetFromJsonAsync<ObjectModel>(
-      new UriBuilder(updatedMachine.Url) { Path = "machine/model" }.Uri,
-      cancellationToken
-    );
+    ObjectModel? model;
+    try
+    {
+      model = await httpClient.GetFromJsonAsync<ObjectModel>(
+        new Uri(parsedBase, "machine/model"),
+        cancellationToken
+      );
+    }
+    catch (OperationCanceledException)
+    {
+      throw;
+    }
+    catch (Exception ex)
+    {
+      throw new OverseerException("machine_connect_failure", ex.Message);
+    }
+
     var tools = model?.Tools;
     var heat = model?.Heat;
 
     if (tools == null || heat == null)
-      throw new InvalidOperationException("Failed to connect to machine");
+      throw new OverseerException("machine_connect_failure");
 
     var machineTools = new List<MachineTool>();
     machineTools.AddRange(heat.BedHeaters.Where(i => i >= 0).Select(i => new MachineTool(MachineToolType.Heater, i, "bed")));
@@ -58,13 +91,12 @@ public class DuetSoftwareFrameworkMachineConfigurationProvider(Func<HttpClient> 
     return updatedMachine;
   }
 
-  static async Task<string?> GetSessionKey(HttpClient client, DuetSoftwareFrameworkMachine machine, CancellationToken cancellationToken)
+  internal static async Task<string?> GetSessionKey(HttpClient client, DuetSoftwareFrameworkMachine machine, CancellationToken cancellationToken)
   {
     var password = string.IsNullOrWhiteSpace(machine.Password) ? DuetSoftwareFrameworkMachine.DefaultPassword : machine.Password;
-    var connection = await client.GetFromJsonAsync<MachineConnectResponse>(
-      new UriBuilder(machine.Url!) { Path = "machine/connect", Query = $"password={password}" }.Uri,
-      cancellationToken
-    );
+    var baseUri = new Uri(machine.Url!.TrimEnd('/') + "/", UriKind.Absolute);
+    var connectUri = new Uri(baseUri, $"machine/connect?password={Uri.EscapeDataString(password)}");
+    var connection = await client.GetFromJsonAsync<MachineConnectResponse>(connectUri, cancellationToken);
 
     return connection?.SessionKey;
   }

@@ -81,8 +81,8 @@ public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFac
 
     cancellationToken.ThrowIfCancellationRequested();
 
-    var httpClient = httpClientFactory();
-    var sessionKey = await GetSessionKey(httpClient, Machine, cancellationToken);
+    using var httpClient = httpClientFactory();
+    var sessionKey = await DuetSoftwareFrameworkMachineConfigurationProvider.GetSessionKey(httpClient, Machine, cancellationToken);
 
     if (sessionKey != null)
     {
@@ -90,24 +90,11 @@ public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFac
       httpClient.DefaultRequestHeaders.Add("X-Session-Key", sessionKey);
     }
 
-    var uri = new UriBuilder(Machine.Url!) { Path = "machine/code", Query = "async=true" }.Uri.ToString();
-    var content = new StringContent(command, Encoding.UTF8, "text/plain");
-    await httpClient.PostAsync(uri, content, cancellationToken);
-  }
-
-  private static async Task<string?> GetSessionKey(
-    HttpClient client,
-    DuetSoftwareFrameworkMachine machine,
-    CancellationToken cancellationToken
-  )
-  {
-    var password = string.IsNullOrWhiteSpace(machine.Password) ? RepRapFirmwareMachine.DefaultPassword : machine.Password;
-    var connection = await client.GetFromJsonAsync<MachineConnectResponse>(
-      new UriBuilder(machine.Url!) { Path = "machine/connect", Query = $"password={password}" }.Uri,
-      cancellationToken
-    );
-
-    return connection?.SessionKey;
+    var baseUri = new Uri(Machine.Url!.TrimEnd('/') + "/", UriKind.Absolute);
+    var uri = new Uri(baseUri, "machine/code?async=true");
+    using var content = new StringContent(command, Encoding.UTF8, "text/plain");
+    using var response = await httpClient.PostAsync(uri, content, cancellationToken);
+    response.EnsureSuccessStatusCode();
   }
 
   private async Task ConnectWebSocket(CancellationToken cancellationToken)
@@ -122,18 +109,22 @@ public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFac
         _webSocket?.Dispose();
         _webSocket = new ClientWebSocket();
 
-        var httpClient = httpClientFactory();
-        var sessionKey = await GetSessionKey(httpClient, Machine, cancellationToken);
+        using var httpClient = httpClientFactory();
+        var sessionKey = await DuetSoftwareFrameworkMachineConfigurationProvider.GetSessionKey(httpClient, Machine, cancellationToken);
         if (sessionKey == null)
         {
+          OnStatusUpdated(new MachineStatus { MachineId = Machine.Id });
           await Task.Delay(5000, cancellationToken);
           continue;
         }
 
-        var wsUri = new UriBuilder(Machine.WebSocketUri!) { Query = $"sessionKey={sessionKey}" }.Uri;
-        await _webSocket.ConnectAsync(wsUri, cancellationToken);
+        var wsUri = new UriBuilder(Machine.WebSocketUri!) { Query = $"sessionKey={Uri.EscapeDataString(sessionKey)}" }.Uri;
+        await _webSocket.ConnectAsync(wsUri, httpClient, cancellationToken);
 
         await ReceiveMessages(cancellationToken);
+
+        if (!cancellationToken.IsCancellationRequested)
+          OnStatusUpdated(new MachineStatus { MachineId = Machine.Id });
       }
       catch (Exception) when (!cancellationToken.IsCancellationRequested)
       {
@@ -155,7 +146,7 @@ public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFac
       {
         receiveResult = await webSocket.ReceiveAsync(new ArraySegment<byte>(buffer), cancellationToken);
         if (receiveResult.MessageType == WebSocketMessageType.Close)
-          break;
+          return;
 
         ms.Write(buffer, 0, receiveResult.Count);
       } while (!receiveResult.EndOfMessage);
@@ -243,27 +234,29 @@ public class DuetSoftwareFrameworkMachineProvider(Func<HttpClient> httpClientFac
 
   protected override Dictionary<int, MachineTemperatureStatus> ReadTemperatures(Heat heat)
   {
+    var heaters = heat.Heaters?.ToList() ?? [];
     return Machine
         ?.Tools.Where(m => m.ToolType == MachineToolType.Heater)
         .Select(m =>
         {
-          var heater = heat.Heaters.ElementAt(m.Index);
+          var heater = m.Index >= 0 && m.Index < heaters.Count ? heaters[m.Index] : null;
+          var previous = _lastStatus?.Temperatures?.GetValueOrDefault(m.Index);
 
-          if (heater.Current == 0)
+          if (heater?.Current is null)
           {
-            return _lastStatus?.Temperatures?.GetValueOrDefault(m.Index)
+            return previous
               ?? new MachineTemperatureStatus
               {
                 Actual = 0,
-                Target = 0,
+                Target = heater?.Active ?? 0,
                 HeaterIndex = m.Index,
               };
           }
 
           return new MachineTemperatureStatus
           {
-            Actual = heater.Current,
-            Target = heater.Active,
+            Actual = heater.Current.Value,
+            Target = heater.Active ?? previous?.Target ?? 0,
             HeaterIndex = m.Index,
           };
         })
