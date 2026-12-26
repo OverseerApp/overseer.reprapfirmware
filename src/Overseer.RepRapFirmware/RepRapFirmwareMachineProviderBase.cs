@@ -136,15 +136,16 @@ public abstract class RepRapFirmwareMachineProviderBase<TMachine>(IPluginLogger 
 
   protected virtual Dictionary<int, MachineTemperatureStatus> ReadTemperatures(Heat heat)
   {
+    var heaters = heat.Heaters?.ToList() ?? [];
     return Machine
         ?.Tools.Where(m => m.ToolType == MachineToolType.Heater)
         .Select(m =>
         {
-          var heater = heat.Heaters.ElementAt(m.Index);
+          var heater = m.Index >= 0 && m.Index < heaters.Count ? heaters[m.Index] : null;
           return new MachineTemperatureStatus
           {
-            Actual = heater.Current,
-            Target = heater.Active,
+            Actual = heater?.Current ?? 0,
+            Target = heater?.Active ?? 0,
             HeaterIndex = m.Index,
           };
         })

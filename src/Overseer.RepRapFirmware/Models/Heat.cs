@@ -14,9 +14,9 @@ public enum HeaterState
 
 public class Heater
 {
-  public double Active { get; set; }
+  public double? Active { get; set; }
   public double AvgPwm { get; set; }
-  public double Current { get; set; }
+  public double? Current { get; set; }
   public double Max { get; set; }
   public int MaxBadReadings { get; set; }
   public double MaxHeatingFaultTime { get; set; }
@@ -35,5 +35,5 @@ public class Heat
 
   public IEnumerable<int> ChamberHeaters { get; set; } = [];
 
-  public IEnumerable<Heater> Heaters { get; set; } = [];
+  public IEnumerable<Heater?> Heaters { get; set; } = [];
 }
